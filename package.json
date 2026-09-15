@@ -1,6 +1,6 @@
 {
     "name": "svn-merge-tool",
-    "version": "1.0.10",
+    "version": "1.0.11",
     "description": "SVN branch merge CLI tool - merge specific revisions one by one",
     "license": "MIT",
     "homepage": "https://github.com/alanwalk/svn-merge-tool#readme",
@@ -28,7 +28,8 @@
         "start": "ts-node src/index.ts",
         "build": "tsc",
         "lint": "tsc --noEmit",
-        "prepublishOnly": "npm run lint && npm run build"
+        "test": "npm run build && node --test tests/svn-status.test.js",
+        "prepublishOnly": "npm run lint && npm test"
     },
     "dependencies": {
         "commander": "^12.1.0",

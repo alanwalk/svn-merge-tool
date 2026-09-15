@@ -158,11 +158,15 @@ The log file is written to the `output` directory (default: `.svnmerge/` under w
 
 ## Changelog
 
-### 1.0.8
-- Fix: property-only modified paths after merge are now kept for post-merge change detection, so workspace-level `svn:mergeinfo` updates are included in auto-commit
+### 1.0.11
+- Fix: ignore `svn status` conflict-summary text when collecting selective auto-commit targets, preventing bogus paths such as `of conflicts:` from causing `E020024`
+- Test: add a regression test for modified paths, text/tree conflicts, and conflict-summary output
 
 ### 1.0.10
 - Fix: auto-commit now passes the commit message and changed-path list through temporary files, avoiding Windows `ENAMETOOLONG` failures on large merges
+
+### 1.0.8
+- Fix: property-only modified paths after merge are now kept for post-merge change detection, so workspace-level `svn:mergeinfo` updates are included in auto-commit
 
 ### 1.0.7
 - Fix: no-`-r` auto-discovered revisions no longer trigger a second confirmation prompt

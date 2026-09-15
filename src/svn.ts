@@ -175,14 +175,24 @@ export function svnStatusAfterMerge(workspace: string): {
   modifications: { path: string; isDirectory: boolean }[];
 } {
   const { stdout } = runSvn(['status', workspace]);
+  return parseSvnStatusOutput(stdout);
+}
+
+/** Parse only real seven-column `svn status` records, ignoring summary text. */
+export function parseSvnStatusOutput(stdout: string): {
+  conflicts: ConflictInfo[];
+  modifications: { path: string; isDirectory: boolean }[];
+} {
   const conflicts: ConflictInfo[] = [];
   const modifications: { path: string; isDirectory: boolean }[] = [];
 
   for (const line of stdout.split(/\r?\n/)) {
-    if (line.length < 2) continue;
+    // SVN may append lines such as "Summary of conflicts:". Without validating
+    // the status columns, that line becomes a bogus path named "of conflicts:".
+    if (!/^[ ACDIMRX?!~][ CM][ L][ +][ S][ KOTB][ C] /.test(line)) continue;
     const col0 = line[0];
     const col1 = line[1];
-    const col6 = line.length > 6 ? line[6] : ' ';
+    const col6 = line[6];
     const filePath = line.slice(8).trim();
     if (!filePath) continue;
 
