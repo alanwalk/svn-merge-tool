@@ -227,6 +227,10 @@ The log file is written to the `output` directory (default: `.svnmerge/` under w
 MIT
 ## Non-interactive merge API
 
+Revision eligibility is determined by branch-root mergeinfo. Historical subtree gaps do not automatically re-enter the merge plan when the revision is already recorded at the branch root.
+
+Successful intermediate merges with recognized ordinary SVN notifications use non-recursive status checks for the affected paths, their parent directories and earlier changes. Conflicts, structural changes, ignored/protected paths, unexpected notifications and failed local status queries fall back to a full working-copy scan. Complete scans are required after update and before the merge summary and commit.
+
 `svnmerge --managed` reads a single JSON request from stdin and emits newline-delimited JSON progress, log, and result events. It applies workspace and global ignore rules and preserves `ignore-on-commit` files. The caller controls submission. The managed entry never commits, even when the workspace YAML enables `commit`.
 
 ```json

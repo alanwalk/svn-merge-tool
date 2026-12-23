@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { svnUpdate, svnMerge, svnResolve, svnReadStatusAsync, svnCommit, svnMergedRevisions, isConflict, isChange, type StatusEntry, type StatusReadOptions } from './svn.js';
 import { dirtyEntries, snapshotIgnored, changedIgnored, ignoredChangelist, pathKey, containsPath } from './workspace.js';
 import { logError } from './run-log.js';
+import { collectMergeNotification, planTargetedStatus, reconcileTargetedStatus, type MergeNotifications } from './merge-status.js';
 
 export interface ConflictResult {
   path: string;
@@ -50,6 +51,12 @@ export interface MergeExecutionOptions {
   onBatch?: (batch: MergeBatchResult) => void;
 }
 
+interface MergeCheck {
+  merged: boolean;
+  finalBatch: boolean;
+  notifications: MergeNotifications;
+}
+
 export function requestedRevisions(args: string[]): string[] {
   if (args[0] === '-c' && /^\d+(,\d+)*$/.test(args[1])) return [...new Set(args[1].split(','))];
   if (args[0] === '-r' && /^\d+:\d+$/.test(args[1])) {
@@ -67,6 +74,8 @@ export async function mergeBranch(
   const result: MergeResult = { branch, path, status: 'error', changes: [], conflicts: [] };
   const touchedIgnored = new Set<string>();
   let revertedPaths: string[] = [];
+  let previousState: StatusEntry[] = [];
+  const ordinaryOptions = { includeCleanChangelists: false };
   const recordLine = (line: string) => {
     // SVN update/merge notifications have four status columns followed by a path.
     if (/^[ ADUGCEBR]{4} /.test(line) && /[ADUGCEBR]/.test(line.slice(0, 4))) {
@@ -77,18 +86,47 @@ export async function mergeBranch(
     }
     onLine(line);
   };
+  const readFullStatus = async (reason: string) => {
+    onLine(`全量状态检查: ${reason}`);
+    return { state: await ops.status(path, ordinaryOptions) };
+  };
+
+  const readStatusForResolution = async (mergeCheck?: MergeCheck): Promise<{ state: StatusEntry[]; protectedChanges?: string[] }> => {
+    if (!mergeCheck) return readFullStatus('更新后完整检查');
+    if (!mergeCheck.merged) return readFullStatus('SVN merge 失败');
+    if (mergeCheck.finalBatch) return readFullStatus('合并汇总前完整检查');
+    if (touchedIgnored.size) return readFullStatus('涉及受保护文件');
+
+    try {
+      const plan = await planTargetedStatus(path, mergeCheck.notifications, previousState, result.mergeIgnores ?? [], Object.keys(result.ignoredSnapshot ?? {}));
+      if ('reason' in plan) return readFullStatus(plan.reason);
+
+      onLine(`局部状态检查: ${plan.targets.length} 个路径`);
+      const entries = await ops.status(path, { ...ordinaryOptions, targets: plan.targets });
+      const state = reconcileTargetedStatus(previousState, plan.targets, entries);
+      if (!state) return readFullStatus('局部状态出现异常');
+
+      const protectedChanges = await changedIgnored(result.ignoredSnapshot ?? {});
+      if (protectedChanges.length) return readFullStatus('受保护文件发生变化');
+      return { state, protectedChanges };
+    } catch (error) {
+      logError(`局部状态检查/${branch}`, error);
+      return readFullStatus('局部状态读取失败');
+    }
+  };
+
   // Resolve only newly encountered conflicts, never pre-existing conflicts.
-  const resolveConflicts = async () => {
+  const resolveConflicts = async (mergeCheck?: MergeCheck) => {
     const ignores = result.mergeIgnores ?? [];
-    const ordinaryOptions = { includeCleanChangelists: false };
-    let state = await ops.status(path, ordinaryOptions);
+    let { state, protectedChanges } = await readStatusForResolution(mergeCheck);
     if (state.some(entry => isMergeIgnoreChange(entry, ignores))) {
       // A recursive revert must also protect clean changelist members below the affected paths.
       state = await ops.status(path, { ordinaryStatus: state });
       const reverted = await revertMergeIgnores(path, ignores, state, onLine, entry => revertedPaths.push(entry.path));
       if (reverted) state = await ops.status(path, ordinaryOptions);
+      protectedChanges = undefined;
     }
-    for (const changed of await changedIgnored(result.ignoredSnapshot ?? {})) touchedIgnored.add(changed);
+    for (const changed of protectedChanges ?? await changedIgnored(result.ignoredSnapshot ?? {})) touchedIgnored.add(changed);
     const conflicts = state.filter(isConflict);
     for (const entry of conflicts) {
       if (entry.changelist === ignoredChangelist || pathKey(entry.path) in (result.ignoredSnapshot ?? {})) touchedIgnored.add(pathKey(entry.path));
@@ -119,6 +157,7 @@ export async function mergeBranch(
         if (!remaining) detail.resolution = 'working';
       }
     }
+    previousState = state;
     result.changes = state.filter(entry => isChange(entry) && !isMergeIgnored(entry.path, result.mergeIgnores ?? []) && entry.changelist !== ignoredChangelist && !(pathKey(entry.path) in (result.ignoredSnapshot ?? {})));
     return state.some(isConflict) || touchedIgnored.size > 0;
   };
@@ -163,9 +202,21 @@ export async function mergeBranch(
       const filteredArgs = ['-c', batchRevisions.join(',')];
       const conflictStart = result.conflicts.length;
       revertedPaths = [];
+      const notifications: MergeNotifications = { paths: new Map(), textPaths: new Set(), sawChange: false };
+      const finalBatch = offset + batchSize >= result.revisions.length;
       onLine(`svn merge ${filteredArgs.join(' ')} ${sourceUrl}`);
-      const merged = await ops.merge(sourceUrl, filteredArgs, path, recordLine);
-      const unresolved = await resolveConflicts();
+      let merged: boolean;
+      try {
+        merged = await ops.merge(sourceUrl, filteredArgs, path, (line, stream, rawLine) => {
+          recordLine(line);
+          collectMergeNotification(path, notifications, line, stream, rawLine);
+        });
+      } catch (error) {
+        logError(`合并/${branch}`, error);
+        await resolveConflicts({ merged: false, finalBatch, notifications });
+        throw error;
+      }
+      const unresolved = await resolveConflicts({ merged, finalBatch, notifications });
       options.onBatch?.({ revisions: batchRevisions, success: merged && !unresolved,
         changes: result.changes, conflicts: result.conflicts.slice(conflictStart), reverted: revertedPaths });
       if (!merged) throw new Error('merge 失败，可能仅部分合并，不提交');

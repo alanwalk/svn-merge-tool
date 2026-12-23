@@ -61,6 +61,20 @@ test('managed entry applies project and global rules, never commits, and blocks 
     }
     assert.equal(readFileSync(join(root, 'target/normal.txt'), 'utf8'), 'incoming\n');
 
+    // The branch root is authoritative even when a subtree retains explicit stale mergeinfo.
+    const mergedTarget = join(root, 'target');
+    svn('commit', mergedTarget, '-m', 'record managed merge');
+    svn('propset', 'svn:mergeinfo', '/source/normal.txt:1', join(mergedTarget, 'normal.txt'));
+    svn('commit', join(mergedTarget, 'normal.txt'), '-m', 'historical subtree mergeinfo');
+    svn('update', mergedTarget);
+    const recursive = svn('mergeinfo', '--show-revs', 'eligible', '--depth', 'infinity', '-r', String(revision), `${url}/source`, mergedTarget);
+    assert.match(recursive, new RegExp(`r${revision}\\*`));
+    const rootOnly = launch('target', [revision]);
+    assert.equal(rootOnly.status, 0, JSON.stringify(rootOnly.events));
+    assert.equal(rootOnly.result.status, 'unchanged');
+    assert.deepEqual(rootOnly.result.skippedRevisions, [String(revision)]);
+    assert.equal(rootOnly.events.filter(event => event.type === 'log' && event.context.includes('mergeinfo') && event.message.startsWith('开始 svn') && event.message.includes('--depth')).length, 0);
+
     // The existing interactive command uses the same engine and still honors its
     // own auto-commit setting after the user confirms the merge.
     const interactive = spawnSync(process.execPath, [bin, '-c', standaloneConfig, '-w', standalone, '-f', `${url}/source`, '-r', String(revision)], {
