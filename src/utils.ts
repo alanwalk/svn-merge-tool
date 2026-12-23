@@ -29,31 +29,6 @@ export function isDir(absPath: string): boolean {
 }
 
 /**
- * Normalise a path to forward-slash lowercase for comparison.
- */
-function normPath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-/**
- * Check whether `absPath` matches any entry in `ignorePaths`.
- * `ignorePaths` contains workspace-relative paths (files or folders).
- * A folder entry also matches any file/folder nested inside it.
- */
-export function isIgnored(absPath: string, workspace: string, ignorePaths: string[]): boolean {
-  if (ignorePaths.length === 0) return false;
-  const rel = normPath(relPath(absPath, workspace));
-  for (const pattern of ignorePaths) {
-    const norm = normPath(pattern);
-    // Exact match or absPath is inside the ignored directory
-    if (rel === norm || rel.startsWith(norm + '/')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
  * Compress a sorted list of revision numbers into a human-readable string.
  * Consecutive sequences become ranges: [1,2,3,5,6] → "1-3, 5-6"
  */

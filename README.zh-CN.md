@@ -8,7 +8,7 @@
 
 - 逐条执行 `svn merge -c`，自动解决冲突
 - **文本 / 属性冲突** → 接受对方修改（`theirs-full`）
-- **树冲突** → 保留本地版本（`working`）
+- **树冲突** → 优先尝试 `theirs-full`，仍存在且无普通冲突时使用 `working`
 - **忽略规则** — 匹配 `ignore-merge` 的路径始终丢弃（revert），即使没有产生冲突
 - `--dry-run` 模式 — 预览待合并的修订版本及其日志，不执行任何实际修改
 - `--commit` — 合并成功后自动执行 `svn commit`，以生成的合并信息作为提交日志
@@ -232,3 +232,14 @@ Merge Summary:
 ## License
 
 MIT
+## 非交互合并接口（供多分支调度器调用）
+
+`svnmerge --managed` 从标准输入读取单个 JSON 请求，按指定工作副本和 revision 执行合并。输出为逐行 JSON 事件，包含 `progress`、`log` 和最终 `result`。该入口读取工作副本根目录的 `svnmerge.yaml`（或 `.yml`）以及 `~/.svnmergerc` 中的全局忽略规则，保留 `ignore-on-commit` 成员并报告未解决冲突。调用者负责统一决定何时提交，配置中的 `commit: true` 不会触发该入口提交。
+
+PowerShell 调用示例：
+
+```powershell
+@{workspace='D:/project/release'; from='https://svn.example.com/project/trunk'; revisions=@(1001,1002)} | ConvertTo-Json -Compress | svnmerge --managed
+```
+
+Node.js 调度器也可以通过 `require('svn-merge-tool/dist/engine/index.js')` 使用同一引擎，`mergeBranch` 接受指定 revision 并返回结构化结果，`checkProtected` 和 `commitBranch` 在统一确认前后校验并提交计划内变更。`withLogSink` 将 SVN 日志传递给调用者，`engineApiVersion` 用于检查接口兼容性。

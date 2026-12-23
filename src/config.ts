@@ -62,7 +62,7 @@ export function loadConfig(configPath: string): ConfigFile {
     throw new Error(`Failed to parse YAML config "${resolved}": ${msg}`);
   }
 
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Config file "${resolved}" is empty or not a YAML mapping.`);
   }
 
@@ -85,10 +85,11 @@ export function loadConfig(configPath: string): ConfigFile {
 
   // ignore: list of workspace-relative paths
   const ignore = doc['ignore'];
-  if (Array.isArray(ignore)) {
-    config.ignore = ignore
-      .filter((item) => typeof item === 'string' && item.trim())
-      .map((item) => (item as string).trim());
+  if (ignore !== undefined) {
+    if (!Array.isArray(ignore) || ignore.some(item => typeof item !== 'string' || !item.trim())) {
+      throw new Error(`${resolved}: ignore 必须是非空路径字符串列表`);
+    }
+    config.ignore = ignore.map((item: string) => item.trim());
   }
 
   // output: stored as-is (absolute or workspace-relative), resolved later

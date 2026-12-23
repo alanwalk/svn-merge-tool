@@ -1,7 +1,4 @@
 import { spawnSync } from 'child_process';
-import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
 
 import { ConflictInfo, ConflictType } from './types';
 import { isDir } from './utils';
@@ -58,7 +55,7 @@ function decodeWithEncoding(buf: Buffer, encoding: string): string | null {
 }
 
 /** Decode svn output using UTF-8 first, then the active Windows console code page. */
-function decodeOutput(buf: Buffer): string {
+export function decodeOutput(buf: Buffer): string {
   const utf8 = decodeWithEncoding(buf, 'utf-8');
   if (utf8 !== null) {
     return utf8;
@@ -79,7 +76,7 @@ function decodeOutput(buf: Buffer): string {
     }
   }
 
-  return buf.toString('utf8');
+  return decodeWithEncoding(buf, 'gb18030') ?? buf.toString('utf8');
 }
 
 /** Run an SVN command synchronously, returning { stdout, stderr, exitCode } */
@@ -124,22 +121,6 @@ export function svnStatusDirty(workspace: string): string[] {
 }
 
 /**
- * Run svn update on the workspace.
- * Throws if the update fails.
- */
-export function svnUpdate(workspace: string): void {
-  process.stdout.write('Updating working copy... ');
-  const { stdout, stderr, exitCode } = runSvn(['update', workspace], workspace);
-  if (exitCode !== 0) {
-    process.stdout.write('\n');
-    throw new Error(`svn update failed:\n${stderr.trim()}`);
-  }
-  // Print the last non-empty line (usually "Updated to revision NNNN." or "At revision NNNN.")
-  const lastLine = stdout.split(/\r?\n/).filter((l) => l.trim()).pop() ?? '';
-  process.stdout.write(`${lastLine}\n`);
-}
-
-/**
  * Verify that the given directory is a valid SVN working copy.
  * Throws if not valid.
  */
@@ -148,34 +129,6 @@ export function svnInfo(workspace: string): void {
   if (exitCode !== 0) {
     throw new Error(`"${workspace}" is not a valid SVN working copy:\n${stderr.trim()}`);
   }
-}
-
-/**
- * Merge a single revision from fromUrl into workspace.
- * Uses --accept postpone to defer conflict resolution.
- */
-export function svnMerge(
-  revision: number,
-  fromUrl: string,
-  workspace: string
-): { stdout: string; stderr: string; exitCode: number } {
-  return runSvn(
-    ['merge', '-c', String(revision), '--accept', 'postpone', fromUrl, workspace],
-    workspace
-  );
-}
-
-/**
- * Combined parse of `svn status` — returns conflicts AND non-conflict
- * modifications in a single SVN call.
- * Replaces calling svnStatusConflicts + svnStatusModifications separately.
- */
-export function svnStatusAfterMerge(workspace: string): {
-  conflicts: ConflictInfo[];
-  modifications: { path: string; isDirectory: boolean }[];
-} {
-  const { stdout } = runSvn(['status', workspace]);
-  return parseSvnStatusOutput(stdout);
 }
 
 /** Parse only real seven-column `svn status` records, ignoring summary text. */
@@ -211,35 +164,6 @@ export function parseSvnStatusOutput(stdout: string): {
   }
 
   return { conflicts, modifications };
-}
-
-/**
- * Revert a path (and all children if it is a directory).
- */
-export function svnRevert(
-  filePath: string,
-  workspace: string
-): { success: boolean; message: string } {
-  const { exitCode, stderr } = runSvn(['revert', '--depth', 'infinity', filePath], workspace);
-  if (exitCode !== 0) {
-    return { success: false, message: stderr.trim() };
-  }
-  return { success: true, message: '' };
-}
-
-/**
- * Resolve a conflicted file using the specified accept strategy.
- */
-export function svnResolve(
-  filePath: string,
-  accept: 'working' | 'theirs-full',
-  workspace: string
-): { success: boolean; message: string } {
-  const { exitCode, stderr } = runSvn(['resolve', '--accept', accept, filePath], workspace);
-  if (exitCode !== 0) {
-    return { success: false, message: stderr.trim() };
-  }
-  return { success: true, message: '' };
 }
 
 /**
@@ -324,51 +248,6 @@ function parseSvnLogOutput(stdout: string, resultMap: Map<number, string>): void
     }
     while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === '') bodyLines.pop();
     if (resultMap.has(rev)) resultMap.set(rev, bodyLines.join('\n'));
-  }
-}
-
-/**
- * Run `svn commit` on the workspace with the given message.
- * If targets are provided, only those paths are committed; otherwise the whole workspace.
- *
- * The commit message and target list are written to temporary files instead of
- * being expanded into the child-process argument list. This is important on
- * Windows, where a merge with many changed paths can exceed the command-line
- * length limit before `svn` even starts (spawnSync ENAMETOOLONG).
- * Throws on non-zero exit code.
- */
-export function svnCommit(workspace: string, message: string, targets?: string[]): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svn-merge-tool-'));
-  const messageFile = path.join(tempDir, 'commit-message.txt');
-  const targetFile = targets && targets.length > 0
-    ? path.join(tempDir, 'commit-targets.txt')
-    : undefined;
-
-  try {
-    fs.writeFileSync(messageFile, message, 'utf8');
-
-    const args = ['commit', '--file', messageFile, '--encoding', 'utf-8'];
-    if (targetFile) {
-      const absoluteTargets = targets!.map((target) =>
-        path.isAbsolute(target) ? target : path.resolve(workspace, target)
-      );
-      fs.writeFileSync(targetFile, `${absoluteTargets.join('\n')}\n`, 'utf8');
-      args.push('--targets', targetFile);
-    } else {
-      args.push(workspace);
-    }
-
-    const { stdout, stderr, exitCode } = runSvn(args, workspace);
-    if (exitCode !== 0) {
-      throw new Error(`svn commit failed (exit ${exitCode}):\n${stderr || stdout}`);
-    }
-    return stdout.trim();
-  } finally {
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // A failed cleanup must not hide the SVN result.
-    }
   }
 }
 

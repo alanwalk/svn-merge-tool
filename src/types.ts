@@ -1,6 +1,6 @@
-/**
- * CLI options parsed from command line arguments
- */
+import type { MergeResult } from './engine/index.js';
+
+/** CLI options parsed from command line arguments. */
 export interface MergeOptions {
   workspace: string;
   fromUrl: string;
@@ -9,6 +9,7 @@ export interface MergeOptions {
   ignorePaths?: string[];
   /** When true, print ignored/reverted entries on the console */
   verbose?: boolean;
+  allowDirty?: boolean;
 }
 
 /**
@@ -22,7 +23,7 @@ export type ConflictType = 'text' | 'tree' | 'property';
 export interface ConflictInfo {
   path: string;
   type: ConflictType;
-  resolution: 'working' | 'theirs-full';
+  resolution: 'working' | 'theirs-full' | 'unresolved';
   isDirectory: boolean;
   /** True when this conflict was silently discarded due to ignore-merge config */
   ignored: boolean;
@@ -60,4 +61,5 @@ export interface MergeSummary {
   withConflicts: number;
   failed: number;
   results: RevisionMergeResult[];
+  execution: MergeResult;
 }

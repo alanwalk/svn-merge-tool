@@ -9,9 +9,9 @@ import { findDefaultConfig, loadConfig } from './config';
 import { Logger } from './logger';
 import { run } from './merger';
 import { buildMessage } from './message';
-import {
-    svnCommit, svnEligibleRevisions, svnInfo, svnLogBatch, svnStatusDirty, svnUpdate
-} from './svn';
+import { svnEligibleRevisions, svnInfo, svnLogBatch, svnStatusDirty } from './svn';
+import { commitBranch, withLogSink } from './engine/index.js';
+import { globalMergeIgnores } from './engine/merge-ignore.js';
 import { MergeOptions } from './types';
 import { checkForUpdate, loadOrCreateRc } from './updater';
 import { compressRevisions, groupSummaryByType, relPath } from './utils';
@@ -57,7 +57,7 @@ const program = new Command();
 program
   .name('svn-merge-tool')
   .description('SVN branch merge tool — merge specific revisions one by one')
-  .version('1.0.11', '-v, --version', 'Output version number')
+  .version('1.0.12', '-v, --version', 'Output version number')
   .option('-c, --config <path>', 'Path to YAML config file')
   .option('-w, --workspace <path>', 'SVN working copy directory')
   .option('-f, --from <url>', 'Source branch URL to merge from')
@@ -96,12 +96,14 @@ Examples:
   svn-merge-tool -c ./svn.yaml -r 84597-84608,84610
   svn-merge-tool -w /path/to/copy -f http://svn.example.com/branches/feature -r 1001
   svn-merge-tool -c ./svn.yaml -w /path/to/override -r 1001,1002,1003
+
+Automation: svnmerge --managed reads a JSON request on stdin and emits JSON events without prompts or commits.
 `
   );
 
 program.parse(process.argv);
 const rcConfig = loadOrCreateRc();
-checkForUpdate('1.0.11', rcConfig);
+checkForUpdate('1.0.12', rcConfig);
 
 const opts = program.opts<{ config?: string; workspace?: string; from?: string; revisions?: string; verbose?: boolean; dryRun?: boolean; output?: string; ignore?: string; commit?: boolean }>();
 
@@ -224,7 +226,7 @@ if (opts.revisions) {
 // ─── Print resolved parameters ───────────────────────────────────────────────
 {
   const cliIgnorePaths = opts.ignore ? opts.ignore.split(',').map((s) => s.trim()).filter(Boolean) : [];
-  const allIgnore = [...rcConfig.globalIgnore, ...configIgnoreMerge, ...cliIgnorePaths];
+  const allIgnore = [...globalMergeIgnores(workspace), ...configIgnoreMerge, ...cliIgnorePaths];
   console.log(CYAN('─── Parameters ───────────────────────────────────────'));
   console.log(CYAN(`  workspace : ${workspace}`));
   console.log(CYAN(`  from      : ${rawFromUrl}`));
@@ -255,15 +257,6 @@ if (dirtyLines.length > 0) {
     console.log(RED('Aborted.'));
     process.exit(1);
   }
-}
-
-// ─── svn update ────────────────────────────────────────────────────────
-try {
-  svnUpdate(workspace);
-} catch (e: unknown) {
-  const msg = e instanceof Error ? e.message : String(e);
-  console.error(RED(`Error: ${msg}`));
-  process.exit(1);
 }
 
 // ─── If no -r provided, discover eligible revisions ──────────────────────────
@@ -347,7 +340,7 @@ if (!autoDiscovered && revisions.length > 0) {
 const cliIgnorePaths = opts.ignore
   ? opts.ignore.split(',').map((s) => s.trim()).filter(Boolean)
   : [];
-const ignorePaths = [...rcConfig.globalIgnore, ...configIgnoreMerge, ...cliIgnorePaths];
+const ignorePaths = [...globalMergeIgnores(workspace), ...configIgnoreMerge, ...cliIgnorePaths];
 
 // ─── Run merge ───────────────────────────────────────────────────────────────
 const options: MergeOptions = {
@@ -356,172 +349,171 @@ const options: MergeOptions = {
   revisions,
   ignorePaths,
   verbose: opts.verbose ?? configVerbose,
+  allowDirty: dirtyLines.length > 0,
 };
 
 const logger = new Logger(outputDir, startTs);
-const summary = run(options, logger);
-// logger stays open until after summary is written to log
+void run(options, logger).then(async summary => {
+  // logger stays open until after summary is written to log
 
-// ─── Console summary helpers ──────────────────────────────────────────────────
-const DONE_GREEN = (s: string) => `\x1b[32m${s}\x1b[0m`;
-const DONE_YELLOW = (s: string) => `\x1b[33m${s}\x1b[0m`;
-const DONE_RED = (s: string) => `\x1b[31m${s}\x1b[0m`;
+  // ─── Console summary helpers ──────────────────────────────────────────────────
+  const DONE_GREEN = (s: string) => `\x1b[32m${s}\x1b[0m`;
+  const DONE_YELLOW = (s: string) => `\x1b[33m${s}\x1b[0m`;
+  const DONE_RED = (s: string) => `\x1b[31m${s}\x1b[0m`;
 
-// ─── Console: conflict summary ────────────────────────────────────────────────
-const verbose = opts.verbose ?? configVerbose;
-const allReverted = summary.results.flatMap((r) => r.reverted ?? []);
-const uniqueReverted = [...new Map(allReverted.map((r) => [r.path, r])).values()];
-const uniqueRevertedRel = uniqueReverted.map((r) => ({
-  ...r,
-  relPath: relPath(r.path, workspace),
-}));
-uniqueRevertedRel.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  // ─── Console: conflict summary ────────────────────────────────────────────────
+  const verbose = opts.verbose ?? configVerbose;
+  const allReverted = summary.results.flatMap((r) => r.reverted ?? []);
+  const uniqueReverted = [...new Map(allReverted.map((r) => [r.path, r])).values()];
+  const uniqueRevertedRel = uniqueReverted.map((r) => ({
+    ...r,
+    relPath: relPath(r.path, workspace),
+  }));
+  uniqueRevertedRel.sort((a, b) => a.relPath.localeCompare(b.relPath));
 
-const hasActiveConflicts = summary.results.some((r) => r.conflicts.some((c) => !c.ignored));
-const hasIgnoredConflicts = summary.results.some((r) => r.conflicts.some((c) => c.ignored));
-if (hasActiveConflicts || summary.failed > 0 || (verbose && (uniqueReverted.length > 0 || summary.withConflicts > 0 || hasIgnoredConflicts))) {
-  console.log();
-  console.log('\x1b[1mMerge Summary:\x1b[0m');
-  logger.log('');
-  logger.log('Merge Summary:');
+  const hasActiveConflicts = summary.results.some((r) => r.conflicts.some((c) => !c.ignored));
+  const hasIgnoredConflicts = summary.results.some((r) => r.conflicts.some((c) => c.ignored));
+  if (hasActiveConflicts || summary.failed > 0 || (verbose && (uniqueReverted.length > 0 || summary.withConflicts > 0 || hasIgnoredConflicts))) {
+    console.log();
+    console.log('\x1b[1mMerge Summary:\x1b[0m');
+    logger.log('');
+    logger.log('Merge Summary:');
 
-  for (const result of summary.results) {
-    if (!result.success) {
-      console.log(DONE_RED(`  r${result.revision}  FAILED  ${result.errorMessage ?? ''}`));
-      logger.log(`  r${result.revision}  FAILED  ${result.errorMessage ?? ''}`);
+    for (const result of summary.results) {
+      if (!result.success) {
+        console.log(DONE_RED(`  r${result.revision}  FAILED  ${result.errorMessage ?? ''}`));
+        logger.log(`  r${result.revision}  FAILED  ${result.errorMessage ?? ''}`);
+      }
     }
-  }
 
-  const groups = groupSummaryByType(summary.results, workspace);
-  const GRAY = (s: string) => `\x1b[90m${s}\x1b[0m`;
-  const typeLabels: Record<string, string> = {
-    tree: 'Tree Conflicts',
-    text: 'Text Conflicts',
-    property: 'Property Conflicts',
-  };
+    const groups = groupSummaryByType(summary.results, workspace);
+    const GRAY = (s: string) => `\x1b[90m${s}\x1b[0m`;
+    const typeLabels: Record<string, string> = {
+      tree: 'Tree Conflicts',
+      text: 'Text Conflicts',
+      property: 'Property Conflicts',
+    };
 
-  const DONE_RED_SUMMARY = (s: string) => `\x1b[31m${s}\x1b[0m`;
-  for (const [type, entries] of groups) {
-    if (entries.length === 0) continue;
-    const activeEntries = entries.filter((e) => !e.ignored);
-    const ignoredEntries = entries.filter((e) => e.ignored);
-    // When not verbose, skip groups that have no active entries
-    if (!verbose && activeEntries.length === 0) continue;
-    const countLabel = verbose && ignoredEntries.length > 0
-      ? `${activeEntries.length} + ${ignoredEntries.length} ignored`
-      : `${activeEntries.length}`;
-    const titleColor = activeEntries.length === 0 ? GRAY : (type === 'tree' ? DONE_RED_SUMMARY : DONE_YELLOW);
-    const titleLine = `  ${typeLabels[type]} (${countLabel}):`;
-    console.log(titleColor(titleLine));
-    logger.log(titleLine);
-    for (const e of activeEntries) {
-      const kindTag = e.isDirectory ? '[D]' : '[F]';
-      const line = `    ${kindTag}  ${e.relPath}  (${e.resolution})`;
-      console.log((type === 'tree' ? DONE_RED_SUMMARY : DONE_YELLOW)(line));
-      logger.log(line);
-    }
-    if (verbose) {
-      for (const e of ignoredEntries) {
+    const DONE_RED_SUMMARY = (s: string) => `\x1b[31m${s}\x1b[0m`;
+    for (const [type, entries] of groups) {
+      if (entries.length === 0) continue;
+      const activeEntries = entries.filter((e) => !e.ignored);
+      const ignoredEntries = entries.filter((e) => e.ignored);
+      // When not verbose, skip groups that have no active entries
+      if (!verbose && activeEntries.length === 0) continue;
+      const countLabel = verbose && ignoredEntries.length > 0
+        ? `${activeEntries.length} + ${ignoredEntries.length} ignored`
+        : `${activeEntries.length}`;
+      const titleColor = activeEntries.length === 0 ? GRAY : (type === 'tree' ? DONE_RED_SUMMARY : DONE_YELLOW);
+      const titleLine = `  ${typeLabels[type]} (${countLabel}):`;
+      console.log(titleColor(titleLine));
+      logger.log(titleLine);
+      for (const e of activeEntries) {
         const kindTag = e.isDirectory ? '[D]' : '[F]';
         const line = `    ${kindTag}  ${e.relPath}  (${e.resolution})`;
+        console.log((type === 'tree' ? DONE_RED_SUMMARY : DONE_YELLOW)(line));
+        logger.log(line);
+      }
+      if (verbose) {
+        for (const e of ignoredEntries) {
+          const kindTag = e.isDirectory ? '[D]' : '[F]';
+          const line = `    ${kindTag}  ${e.relPath}  (${e.resolution})`;
+          console.log(GRAY(line));
+          logger.log(line);
+        }
+      }
+    }
+
+    if (verbose && uniqueRevertedRel.length > 0) {
+      const revertTitle = `  Ignored (${uniqueRevertedRel.length}):`;
+      console.log(GRAY(revertTitle));
+      logger.log(revertTitle);
+      for (const r of uniqueRevertedRel) {
+        const kindTag = r.isDirectory ? '[D]' : '[F]';
+        const line = `    ${kindTag}  ${r.relPath}  (ignored)`;
         console.log(GRAY(line));
         logger.log(line);
       }
     }
   }
 
-  if (verbose && uniqueRevertedRel.length > 0) {
-    const revertTitle = `  Ignored (${uniqueRevertedRel.length}):`;
-    console.log(GRAY(revertTitle));
-    logger.log(revertTitle);
-    for (const r of uniqueRevertedRel) {
-      const kindTag = r.isDirectory ? '[D]' : '[F]';
-      const line = `    ${kindTag}  ${r.relPath}  (ignored)`;
-      console.log(GRAY(line));
-      logger.log(line);
-    }
+  // ─── Generate merge message ───────────────────────────────────────────────────
+  console.log('\nGenerating merge message...');
+  const mergeMessage = buildMessage(summary, rawFromUrl);
+  logger.appendRaw('\n' + '='.repeat(72) + '\n');
+  logger.appendRaw(mergeMessage);
+  logger.appendRaw('='.repeat(72) + '\n');
+
+  // ─── Copy merge message to clipboard ─────────────────────────────────────────
+  if (rcConfig.copyToClipboard) {
+    copyToClipboard(mergeMessage);
+    const clipMsg = 'Merge message copied to clipboard.';
+    console.log(CYAN(clipMsg));
+    logger.log(clipMsg);
   }
-}
 
-// ─── Generate merge message ───────────────────────────────────────────────────
-console.log('\nGenerating merge message...');
-const mergeMessage = buildMessage(summary, rawFromUrl);
-logger.appendRaw('\n' + '='.repeat(72) + '\n');
-logger.appendRaw(mergeMessage);
-logger.appendRaw('='.repeat(72) + '\n');
+  // ─── Console: done line ───────────────────────────────────────────────────────
 
-// ─── Copy merge message to clipboard ─────────────────────────────────────────
-if (rcConfig.copyToClipboard) {
-  copyToClipboard(mergeMessage);
-  const clipMsg = 'Merge message copied to clipboard.';
-  console.log(CYAN(clipMsg));
-  logger.log(clipMsg);
-}
+  console.log();
+  console.log(
+    [
+      `Done. Total: ${summary.total}`,
+      DONE_GREEN(`OK: ${summary.succeeded}`),
+      summary.withConflicts > 0 ? DONE_YELLOW(`Conflicts: ${summary.withConflicts}`) : null,
+      summary.failed > 0 ? DONE_RED(`Failed: ${summary.failed}`) : null,
+    ]
+      .filter(Boolean)
+      .join('  ')
+  );
+  console.log(`Log: ${logger.getLogPath()}`);
 
-// ─── Console: done line ───────────────────────────────────────────────────────
-
-console.log();
-console.log(
-  [
-    `Done. Total: ${summary.total}`,
-    DONE_GREEN(`OK: ${summary.succeeded}`),
-    summary.withConflicts > 0 ? DONE_YELLOW(`Conflicts: ${summary.withConflicts}`) : null,
-    summary.failed > 0 ? DONE_RED(`Failed: ${summary.failed}`) : null,
-  ]
-    .filter(Boolean)
-    .join('  ')
-);
-console.log(`Log: ${logger.getLogPath()}`);
-
-// ─── Auto-commit ─────────────────────────────────────────────────────────────
-const shouldCommit = (opts.commit ?? false) || configCommit;
-if (shouldCommit) {
-  if (summary.failed > 0 || hasActiveConflicts) {
-    const reasons: string[] = [];
-    if (summary.failed > 0) {
-      const failedRevs = summary.results.filter((r) => !r.success).map((r) => `r${r.revision}`).join(', ');
-      reasons.push(`${summary.failed} revision(s) failed (${failedRevs})`);
-    }
-    if (hasActiveConflicts) {
-      const conflictRevs = summary.results
-        .filter((r) => r.conflicts.some((c) => !c.ignored))
-        .map((r) => `r${r.revision}`)
-        .join(', ');
-      reasons.push(`unresolved conflicts (${conflictRevs})`);
-    }
-    const msg = `Auto-commit skipped: ${reasons.join(', ')}.`;
-    console.log(DONE_YELLOW(`\n${msg}`));
-    logger.log(msg);
-  } else if (summary.succeeded === 0) {
-    console.log(DONE_YELLOW('\nAuto-commit skipped: no revisions were successfully merged.'));
-    logger.log('Auto-commit skipped: no revisions were successfully merged.');
-  } else {
-    console.log(DONE_GREEN('\nRunning svn commit...'));
-    logger.log('Running svn commit...');
-    try {
-      const allModifiedPaths = [
-        ...new Map(
-          summary.results
-            .filter((r) => r.success)
-            .flatMap((r) => r.modified.map((m) => [m.path, m]))
-        ).values(),
-      ].map((m) => m.path);
-      const commitOut = svnCommit(workspace, mergeMessage, allModifiedPaths.length > 0 ? allModifiedPaths : undefined);
-      console.log(DONE_GREEN('Commit successful.'));
-      if (commitOut) {
-        console.log(commitOut);
-        logger.log(commitOut);
+  // ─── Auto-commit ─────────────────────────────────────────────────────────────
+  const shouldCommit = (opts.commit ?? false) || configCommit;
+  if (shouldCommit) {
+    if (summary.failed > 0 || hasActiveConflicts) {
+      const reasons: string[] = [];
+      if (summary.failed > 0) {
+        const failedRevs = summary.results.filter((r) => !r.success).map((r) => `r${r.revision}`).join(', ');
+        reasons.push(`${summary.failed} revision(s) failed (${failedRevs})`);
       }
-      logger.log('Commit successful.');
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      console.error(DONE_RED(`Auto-commit failed: ${msg}`));
-      logger.log(`Auto-commit failed: ${msg}`);
-      logger.close();
-      process.exit(1);
+      if (hasActiveConflicts) {
+        const conflictRevs = summary.results
+          .filter((r) => r.conflicts.some((c) => !c.ignored))
+          .map((r) => `r${r.revision}`)
+          .join(', ');
+        reasons.push(`unresolved conflicts (${conflictRevs})`);
+      }
+      const msg = `Auto-commit skipped: ${reasons.join(', ')}.`;
+      console.log(DONE_YELLOW(`\n${msg}`));
+      logger.log(msg);
+    } else if (summary.succeeded === 0) {
+      console.log(DONE_YELLOW('\nAuto-commit skipped: no revisions were successfully merged.'));
+      logger.log('Auto-commit skipped: no revisions were successfully merged.');
+    } else {
+      console.log(DONE_GREEN('\nRunning svn commit...'));
+      logger.log('Running svn commit...');
+      try {
+        await withLogSink((context, message) => logger.log(`[${context}] ${message}`), () =>
+        commitBranch(summary.execution, mergeMessage, line => { console.log(line); logger.log(line); }, {}, { refreshIgnores: false }));
+        if (summary.execution.status !== 'committed' && summary.execution.status !== 'unchanged') {
+          throw new Error(summary.execution.message ?? 'Commit failed');
+        }
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error(DONE_RED(`Auto-commit failed: ${msg}`));
+        logger.log(`Auto-commit failed: ${msg}`);
+        logger.close();
+        process.exit(1);
+      }
     }
   }
-}
 
-logger.close();
-process.exit(summary.failed > 0 ? 1 : 0);
+  logger.close();
+  process.exitCode = summary.failed > 0 || summary.execution.status === 'conflict' || summary.execution.status === 'error' ? 1 : 0;
+}).catch(error => {
+  const message = error instanceof Error ? error.message : String(error);
+  logger.log(message);
+  logger.close();
+  console.error(RED(message));
+  process.exitCode = 1;
+});

@@ -8,7 +8,7 @@ A CLI tool for merging specific SVN revisions one by one, with automatic conflic
 
 - Merge revisions individually (`svn merge -c`) with automatic conflict resolution
 - **Text / Property conflicts** → accept incoming (`theirs-full`)
-- **Tree conflicts** → keep local (`working`)
+- **Tree conflicts** → try `theirs-full` and fall back to `working` if only the tree conflict remains
 - **Ignore rules** — paths matching `ignore-merge` patterns are always discarded (reverted), even when they produce no conflict
 - `--dry-run` mode — preview eligible revisions and their log messages without making any changes
 - `-C, --commit` — automatically run `svn commit` after a successful merge, using the generated merge message as the commit log
@@ -225,3 +225,12 @@ The log file is written to the `output` directory (default: `.svnmerge/` under w
 ## License
 
 MIT
+## Non-interactive merge API
+
+`svnmerge --managed` reads a single JSON request from stdin and emits newline-delimited JSON progress, log, and result events. It applies workspace and global ignore rules and preserves `ignore-on-commit` files. The caller controls submission. The managed entry never commits, even when the workspace YAML enables `commit`.
+
+```json
+{"workspace":"D:/project/release","from":"https://svn.example.com/project/trunk","revisions":[1001,1002]}
+```
+
+Node.js callers can use `require('svn-merge-tool/dist/engine/index.js')` to call the same `mergeBranch`, `checkProtected`, and `commitBranch` APIs, and use `withLogSink` to capture progress logs. Check `engineApiVersion` before integrating.

@@ -60,10 +60,19 @@ function loadOrCreateRc(): RcConfig {
     }
   }
 
+  return readRc();
+}
+
+// Programmatic callers must not create configuration or trigger an update check.
+export function readRc(strict = false): RcConfig {
   try {
+    if (!fs.existsSync(RC_PATH)) return { checkUpdate: true, checkInterval: 86400, globalIgnore: [], copyToClipboard: true };
     const raw = fs.readFileSync(RC_PATH, 'utf8');
     const parsed = (yamlLoad(raw) ?? {}) as Record<string, unknown>;
     const gi = parsed['global-ignore'];
+    if (strict && gi !== undefined && (!Array.isArray(gi) || gi.some(item => typeof item !== 'string' || !item.trim()))) {
+      throw new Error('global-ignore 必须是非空路径字符串列表');
+    }
     const globalIgnore: string[] = Array.isArray(gi)
       ? gi.filter((x) => typeof x === 'string' && x.trim()).map((x) => (x as string).trim())
       : [];
@@ -74,7 +83,8 @@ function loadOrCreateRc(): RcConfig {
       globalIgnore,
       copyToClipboard: parsed['copyToClipboard'] !== false,
     };
-  } catch {
+  } catch (error) {
+    if (strict) throw new Error(`${RC_PATH}: ${error instanceof Error ? error.message : String(error)}`);
     return { checkUpdate: true, checkInterval: 86400, globalIgnore: [], copyToClipboard: true };
   }
 }
