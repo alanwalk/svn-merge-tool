@@ -7,7 +7,7 @@ export interface MergeOptions {
   revisions: number[];
   /** Workspace-relative paths to ignore during merge (files or folders) */
   ignorePaths?: string[];
-  /** When true, print ignored/reverted entries on the console */
+  /** Show detailed SVN output during the merge */
   verbose?: boolean;
   allowDirty?: boolean;
 }

@@ -57,11 +57,11 @@ const program = new Command();
 program
   .name('svn-merge-tool')
   .description('SVN branch merge tool — merge specific revisions one by one')
-  .version('1.0.12', '-v, --version', 'Output version number')
+  .version(require('../package.json').version, '-v, --version', 'Output version number')
   .option('-c, --config <path>', 'Path to YAML config file')
   .option('-w, --workspace <path>', 'SVN working copy directory')
   .option('-f, --from <url>', 'Source branch URL to merge from')
-  .option('-V, --verbose', 'Show ignored/reverted file details in console output')
+  .option('-V, --verbose', 'Show SVN commands, file changes and full summary')
   .option('-d, --dry-run', 'List eligible revisions and their log messages without merging')
   .option('-o, --output <path>', 'Output directory for log and message files (overrides config output)')
   .option('-i, --ignore <paths>', 'Comma-separated paths to ignore (appended to config ignore list)')
@@ -103,7 +103,7 @@ Automation: svnmerge --managed reads a JSON request on stdin and emits JSON even
 
 program.parse(process.argv);
 const rcConfig = loadOrCreateRc();
-checkForUpdate('1.0.12', rcConfig);
+checkForUpdate(program.version()!, rcConfig);
 
 const opts = program.opts<{ config?: string; workspace?: string; from?: string; revisions?: string; verbose?: boolean; dryRun?: boolean; output?: string; ignore?: string; commit?: boolean }>();
 
@@ -223,6 +223,8 @@ if (opts.revisions) {
   }
 }
 
+const verbose = opts.verbose ?? configVerbose;
+
 // ─── Print resolved parameters ───────────────────────────────────────────────
 {
   const cliIgnorePaths = opts.ignore ? opts.ignore.split(',').map((s) => s.trim()).filter(Boolean) : [];
@@ -239,7 +241,7 @@ if (opts.revisions) {
       console.log(CYAN(`              ${allIgnore[i]}`));
     }
   };
-  console.log(CYAN(`  verbose   : ${!!(opts.verbose || configVerbose)}`));
+  console.log(CYAN(`  verbose   : ${verbose}`));
   console.log(CYAN(`  dry-run   : ${!!opts.dryRun}`));
   console.log(CYAN(`  commit    : ${!!(opts.commit || configCommit)}`));
   console.log(CYAN(`  revisions : ${revisions.length ? compressRevisions(revisions) : '(auto — all eligible)'}`));
@@ -348,7 +350,7 @@ const options: MergeOptions = {
   fromUrl: rawFromUrl,
   revisions,
   ignorePaths,
-  verbose: opts.verbose ?? configVerbose,
+  verbose,
   allowDirty: dirtyLines.length > 0,
 };
 
@@ -362,7 +364,6 @@ void run(options, logger).then(async summary => {
   const DONE_RED = (s: string) => `\x1b[31m${s}\x1b[0m`;
 
   // ─── Console: conflict summary ────────────────────────────────────────────────
-  const verbose = opts.verbose ?? configVerbose;
   const allReverted = summary.results.flatMap((r) => r.reverted ?? []);
   const uniqueReverted = [...new Map(allReverted.map((r) => [r.path, r])).values()];
   const uniqueRevertedRel = uniqueReverted.map((r) => ({
@@ -493,8 +494,14 @@ void run(options, logger).then(async summary => {
       console.log(DONE_GREEN('\nRunning svn commit...'));
       logger.log('Running svn commit...');
       try {
+        const reportCommit = (line: string) => {
+          logger.log(line);
+          const fileProgress = /^(Adding|Deleting|Sending|Replacing|Transmitting file data)\s/.test(line);
+          if (!verbose && (fileProgress || line === `${summary.execution.branch}: svn commit`)) return;
+          console.log(line);
+        };
         await withLogSink((context, message) => logger.log(`[${context}] ${message}`), () =>
-        commitBranch(summary.execution, mergeMessage, line => { console.log(line); logger.log(line); }, {}, { refreshIgnores: false }));
+          commitBranch(summary.execution, mergeMessage, reportCommit, {}, { refreshIgnores: false }));
         if (summary.execution.status !== 'committed' && summary.execution.status !== 'unchanged') {
           throw new Error(summary.execution.message ?? 'Commit failed');
         }

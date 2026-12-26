@@ -86,32 +86,30 @@ export async function mergeBranch(
     }
     onLine(line);
   };
-  const readFullStatus = async (reason: string) => {
-    onLine(`全量状态检查: ${reason}`);
-    return { state: await ops.status(path, ordinaryOptions) };
-  };
+  const readFullStatus = async () => ({ state: await ops.status(path, ordinaryOptions) });
 
   const readStatusForResolution = async (mergeCheck?: MergeCheck): Promise<{ state: StatusEntry[]; protectedChanges?: string[] }> => {
-    if (!mergeCheck) return readFullStatus('更新后完整检查');
-    if (!mergeCheck.merged) return readFullStatus('SVN merge 失败');
-    if (mergeCheck.finalBatch) return readFullStatus('合并汇总前完整检查');
-    if (touchedIgnored.size) return readFullStatus('涉及受保护文件');
+    if (!mergeCheck || !mergeCheck.merged || mergeCheck.finalBatch || touchedIgnored.size) {
+      return readFullStatus();
+    }
 
     try {
-      const plan = await planTargetedStatus(path, mergeCheck.notifications, previousState, result.mergeIgnores ?? [], Object.keys(result.ignoredSnapshot ?? {}));
-      if ('reason' in plan) return readFullStatus(plan.reason);
+      const protectedPaths = Object.keys(result.ignoredSnapshot ?? {});
+      const targets = await planTargetedStatus(
+        path, mergeCheck.notifications, previousState, result.mergeIgnores ?? [], protectedPaths,
+      );
+      if (!targets) return readFullStatus();
 
-      onLine(`局部状态检查: ${plan.targets.length} 个路径`);
-      const entries = await ops.status(path, { ...ordinaryOptions, targets: plan.targets });
-      const state = reconcileTargetedStatus(previousState, plan.targets, entries);
-      if (!state) return readFullStatus('局部状态出现异常');
+      const entries = await ops.status(path, { ...ordinaryOptions, targets });
+      const state = reconcileTargetedStatus(previousState, targets, entries);
+      if (!state) return readFullStatus();
 
       const protectedChanges = await changedIgnored(result.ignoredSnapshot ?? {});
-      if (protectedChanges.length) return readFullStatus('受保护文件发生变化');
+      if (protectedChanges.length) return readFullStatus();
       return { state, protectedChanges };
     } catch (error) {
-      logError(`局部状态检查/${branch}`, error);
-      return readFullStatus('局部状态读取失败');
+      logError('svn status/' + branch, error);
+      return readFullStatus();
     }
   };
 
@@ -136,6 +134,7 @@ export async function mergeBranch(
         result.conflicts.push({ path: protectedPath, tree: false, resolution: 'unresolved', reason: 'ignore-on-commit 文件被更新或合并触碰，需人工处理' });
       }
     }
+    const attempted: ConflictResult[] = [];
     for (const entry of conflicts) {
       if (touchedIgnored.has(pathKey(entry.path))) continue;
       let type: ConflictResult['type'] = 'property';
@@ -143,23 +142,32 @@ export async function mergeBranch(
       else if (entry.text === 'C') type = 'text';
       const detail: ConflictResult = { path: entry.path, tree: entry.treeConflict, type, resolution: 'unresolved' };
       result.conflicts.push(detail);
+      attempted.push(detail);
       onLine(`解决${detail.tree ? '树' : '普通'}冲突: ${entry.path} (theirs-full)`);
-      await ops.resolve(entry.path, 'theirs-full', onLine);
-      state = await ops.status(path, ordinaryOptions);
-      let remaining = state.find(item => item.path === entry.path && isConflict(item));
-      if (!remaining) {
+      const resolved = await ops.resolve(entry.path, 'theirs-full', onLine);
+      if (resolved) {
         detail.resolution = 'theirs-full';
-      } else if (remaining.treeConflict && remaining.text !== 'C' && remaining.property !== 'C') {
+      } else if (entry.treeConflict && entry.text !== 'C' && entry.property !== 'C') {
         onLine(`树冲突回退: ${entry.path} (accept working，保留工作副本状态)`);
-        await ops.resolve(entry.path, 'working', onLine);
-        state = await ops.status(path, ordinaryOptions);
-        remaining = state.find(item => item.path === entry.path && isConflict(item));
-        if (!remaining) detail.resolution = 'working';
+        if (await ops.resolve(entry.path, 'working', onLine)) detail.resolution = 'working';
       }
+    }
+
+    // 中间版本沿用下一版的状态检查。结束时才需要解决冲突后的准确提交清单。
+    const failed = attempted.some(detail => detail.resolution === 'unresolved');
+    const lastStep = !mergeCheck || !mergeCheck.merged || mergeCheck.finalBatch;
+    let unresolved = failed || touchedIgnored.size > 0;
+    if (attempted.length && lastStep && !unresolved) {
+      state = await ops.status(path, ordinaryOptions);
+      const remaining = new Set(state.filter(isConflict).map(entry => entry.path));
+      for (const detail of attempted) {
+        if (remaining.has(detail.path)) detail.resolution = 'unresolved';
+      }
+      unresolved = remaining.size > 0;
     }
     previousState = state;
     result.changes = state.filter(entry => isChange(entry) && !isMergeIgnored(entry.path, result.mergeIgnores ?? []) && entry.changelist !== ignoredChangelist && !(pathKey(entry.path) in (result.ignoredSnapshot ?? {})));
-    return state.some(isConflict) || touchedIgnored.size > 0;
+    return unresolved;
   };
   try {
     if (!path || !ops.exists(path)) throw new Error(`路径不存在: ${path}`);

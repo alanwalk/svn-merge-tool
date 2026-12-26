@@ -46,7 +46,7 @@ svn-merge-tool [选项]
   -r, --revisions <list>    修订版本或范围，例如 1001,1002-1005,1008
   -o, --output <path>       输出文件目录（覆盖配置中的 output）
   -i, --ignore <paths>      逗号分隔的忽略路径（追加到配置的 ignore 列表）
-  -V, --verbose             在控制台显示 ignored/reverted 文件详情
+  -V, --verbose             显示 SVN 命令、文件变更和完整汇总
   -d, --dry-run             列出待合并修订版本及日志，不执行合并
   -C, --commit              合并成功后自动执行 svn commit（使用生成的合并信息）
   -v, --version             显示版本号
@@ -91,7 +91,7 @@ workspace: /path/to/working-copy
 from: http://svn.example.com/branches/feature
 output: /logs/svn             # 可选
 commit: true                  # 可选：合并成功后自动 svn commit
-verbose: false                # 可选：显示 ignored/reverted 详情（等同于 -V）
+verbose: false                # 可选：显示详细过程和汇总（等同于 -V）
 ignore:
   - src/thirdparty/generated
   - assets/auto-generated/catalog.json
@@ -103,7 +103,7 @@ ignore:
 | `from`      | 合并来源分支 URL（等同于 `-f`）                                                            |
 | `output`    | 输出文件目录。绝对路径或相对于 workspace 的路径，默认为 workspace 下的 `.svnmerge/` 目录。 |
 | `commit`    | 设为 `true` 则合并成功后自动执行 `svn commit`（等同于 `-C`）                               |
-| `verbose`   | 设为 `true` 则在控制台显示 ignored/reverted 文件详情（等同于 `-V`）                        |
+| `verbose`   | 开启详细过程和汇总，等同于 `-V`。默认每版一行                        |
 | `ignore`    | 需要始终丢弃的工作副本相对路径（文件或目录）。`-i` 传入的路径会追加到此列表。              |
 
 命令行选项 `-w`、`-f`、`-o`、`-V`、`-C` 会覆盖配置文件中的对应值。

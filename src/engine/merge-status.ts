@@ -8,7 +8,7 @@ export interface MergeNotifications {
   paths: Map<string, string>;
   textPaths: Set<string>;
   sawChange: boolean;
-  fallbackReason?: string;
+  requiresFullScan?: boolean;
 }
 
 const MAX_TARGETS = 128;
@@ -19,20 +19,20 @@ function addNotificationPath(root: string, notifications: MergeNotifications, pa
   const resolved = resolve(path);
   if (!path || path !== path.trim() || /[\x00-\x1f\x7f\uFFFD]/.test(path) ||
     !containsPath(root, resolved) || containsPath(join(root, '.svn'), resolved)) {
-    notifications.fallbackReason = '通知路径无法安全确认';
+    notifications.requiresFullScan = true;
     return;
   }
   const key = pathKey(resolved);
   notifications.paths.set(key, resolved);
-  if (notifications.paths.size > MAX_TARGETS) notifications.fallbackReason = '局部路径数量超限';
+  if (notifications.paths.size > MAX_TARGETS) notifications.requiresFullScan = true;
   if (textChange) notifications.textPaths.add(key);
 }
 
 /** Only ordinary text/property updates and known mergeinfo headers are safe for a targeted scan. */
 export function collectMergeNotification(root: string, notifications: MergeNotifications, line: string, stream?: 'stdout' | 'stderr', rawLine?: string): void {
-  if (notifications.fallbackReason) return;
+  if (notifications.requiresFullScan) return;
   if (stream === 'stderr' || (rawLine !== undefined && rawLine !== line)) {
-    notifications.fallbackReason = '命令存在警告或路径输出不完整';
+    notifications.requiresFullScan = true;
     return;
   }
 
@@ -46,7 +46,7 @@ export function collectMergeNotification(root: string, notifications: MergeNotif
   // conflicts, skips, external/unknown output and warnings require a full scan.
   const change = /^([ UG])([ UG]) {3}(.+)$/.exec(line);
   if (!change || (change[1] === ' ' && change[2] === ' ')) {
-    notifications.fallbackReason = '存在冲突、结构变更或无法识别的合并输出';
+    notifications.requiresFullScan = true;
     return;
   }
   notifications.sawChange = true;
@@ -56,11 +56,11 @@ export function collectMergeNotification(root: string, notifications: MergeNotif
 export async function planTargetedStatus(
   root: string, notifications: MergeNotifications, previousState: StatusEntry[],
   ignores: string[], protectedPaths: string[],
-): Promise<{ targets: string[] } | { reason: string }> {
-  if (notifications.fallbackReason) return { reason: notifications.fallbackReason };
-  if (!notifications.sawChange) return { reason: '没有可靠的文件变更通知' };
+): Promise<string[] | undefined> {
+  if (notifications.requiresFullScan) return;
+  if (!notifications.sawChange) return;
   if (previousState.some(entry => isConflict(entry) || 'ADR!~'.includes(entry.text))) {
-    return { reason: '已有结构变更或冲突' };
+    return;
   }
 
   const externalPaths = previousState.filter(entry => entry.text === 'X').map(entry => entry.path);
@@ -83,7 +83,7 @@ export async function planTargetedStatus(
 
   const paths = [...targets.values()];
   if (paths.length > MAX_TARGETS || paths.reduce((length, path) => length + path.length + 5, 0) > MAX_TARGET_ARGUMENT_LENGTH) {
-    return { reason: '局部路径数量或命令长度超限' };
+    return;
   }
 
   try {
@@ -91,19 +91,19 @@ export async function planTargetedStatus(
       if (!containsPath(root, path) || isMergeIgnored(path, ignores) ||
         protectedPaths.some(protectedPath => containsPath(protectedPath, path)) ||
         externalPaths.some(external => containsPath(external, path))) {
-        return { reason: '涉及忽略、受保护或外部工作副本路径' };
+        return;
       }
       await assertCleanupPath(root, path, true);
       const info = await lstat(path);
       if (info.isSymbolicLink() || (!info.isDirectory() && !info.isFile()) ||
         (notifications.textPaths.has(pathKey(path)) && !info.isFile())) {
-        return { reason: '文件类型或链接路径无法安全确认' };
+        return;
       }
     }
   } catch {
-    return { reason: '无法验证局部状态检查路径' };
+    return;
   }
-  return { targets: paths };
+  return paths;
 }
 
 /** Replace the queried entries, including files that have returned to a clean state. */

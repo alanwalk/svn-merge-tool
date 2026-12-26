@@ -22,7 +22,7 @@ test('unknown, skipped, conflict, structural, warning and unsafe notifications r
   try {
     const normal = [[`--- Merging r5 into '${root}':`, 'stdout'], [`U    ${file}`, 'stdout'], [` U   ${root}`, 'stdout']];
     const safe = await planTargetedStatus(root, notifications(root, normal), [], [], []);
-    assert.deepEqual(new Set(safe.targets), new Set([root, file]));
+    assert.deepEqual(new Set(safe), new Set([root, file]));
     assert.throws(() => parseStatusXml('<status><changelist name="test"/></status>', [file]), /未完整返回/);
     assert.throws(() => parseStatusXml(`<status><target path="${file}"><entry path="${file}"></entry></target></status>`, [file]), /缺少 wc-status/);
     assert.deepEqual(parseStatusXml(`<status><target path="${file}"></target></status>`, [file]), []);
@@ -38,14 +38,14 @@ test('unknown, skipped, conflict, structural, warning and unsafe notifications r
     ];
     for (const line of unsafeLines) {
       const result = await planTargetedStatus(root, notifications(root, [...normal, line]), [], [], []);
-      assert.ok(result.reason, `expected full scan for ${line.join(' ')}`);
+      assert.equal(result, undefined, `expected full scan for ${line.join(' ')}`);
     }
-    assert.ok((await planTargetedStatus(root, notifications(root, []), [], [], [])).reason);
-    assert.ok((await planTargetedStatus(root, notifications(root, normal), [], [file], [])).reason);
-    assert.ok((await planTargetedStatus(root, notifications(root, normal), [], [], [file])).reason);
-    assert.ok((await planTargetedStatus(root, notifications(root, normal), [{ path: file, text: 'A', property: ' ', treeConflict: false }], [], [])).reason);
+    assert.equal(await planTargetedStatus(root, notifications(root, []), [], [], []), undefined);
+    assert.equal(await planTargetedStatus(root, notifications(root, normal), [], [file], []), undefined);
+    assert.equal(await planTargetedStatus(root, notifications(root, normal), [], [], [file]), undefined);
+    assert.equal(await planTargetedStatus(root, notifications(root, normal), [{ path: file, text: 'A', property: ' ', treeConflict: false }], [], []), undefined);
     const manyPaths = Array.from({ length: 129 }, (_, index) => [`U    ${join(root, `file${index}.txt`)}`, 'stdout']);
-    assert.match((await planTargetedStatus(root, notifications(root, manyPaths), [], [], [])).reason, /数量超限/);
+    assert.equal(await planTargetedStatus(root, notifications(root, manyPaths), [], [], []), undefined);
 
     const previous = [{ path: file, text: 'M', property: ' ', treeConflict: false }];
     assert.deepEqual(reconcileTargetedStatus(previous, [file], []), [], 'a clean path replaces its cached dirty state');
@@ -70,13 +70,14 @@ test('targeted merge status matches full scans and exceptions trigger full scans
     const url = pathToFileURL(repo).href;
     const seed = join(root, 'seed');
     mkdirSync(seed);
-    for (const name of ['a @ file.txt', 'b.txt', 'ignored.txt', 'conflict.txt', 'protected.txt']) writeFileSync(join(seed, name), 'base\n');
+    for (const name of ['a @ file.txt', 'b.txt', 'ignored.txt', 'conflict.txt', 'second-conflict.txt', 'protected.txt']) writeFileSync(join(seed, name), 'base\n');
     svn('import', seed, `${url}/source`, '-m', 'initial');
     for (const branch of ['fast', 'full', 'fallback', 'protected', 'silent-protected', 'failed']) svn('copy', `${url}/source`, `${url}/${branch}`, '-m', 'branch');
     for (const branch of ['source', 'fast', 'full', 'fallback', 'protected', 'silent-protected', 'failed']) svn('checkout', `${url}/${branch}`, join(root, branch));
     for (const branch of ['fast', 'full']) {
       const workspace = join(root, branch);
       writeFileSync(join(workspace, 'conflict.txt'), 'branch content\n');
+      writeFileSync(join(workspace, 'second-conflict.txt'), 'another branch change\n');
       svn('commit', workspace, '-m', 'diverge');
     }
     const protectedWorkspace = join(root, 'protected');
@@ -95,6 +96,7 @@ test('targeted merge status matches full scans and exceptions trigger full scans
     revisions.push(commit('b.txt', 'second\n'));
     revisions.push(commit('a @ file.txt', 'base\n'));
     revisions.push(commit('ignored.txt', 'ignored incoming\n'));
+    writeFileSync(join(source, 'second-conflict.txt'), 'second incoming\n');
     revisions.push(commit('conflict.txt', 'source conflict\n'));
     writeFileSync(join(source, 'added.txt'), 'new\n');
     svn('add', join(source, 'added.txt'));
@@ -116,7 +118,21 @@ test('targeted merge status matches full scans and exceptions trigger full scans
       }));
       return { result, lines, commands, batches };
     };
-    const fast = await launch('fast', revisions);
+    let conflictScans = 0;
+    let mergingConflicts = false;
+    const fast = await launch('fast', revisions, {
+      merge: async (from, args, target, notify) => {
+        mergingConflicts = args[1] === revisions[4];
+        return svnMerge(from, args, target, notify);
+      },
+      status: async (path, options) => {
+        if (mergingConflicts && !options?.targets) conflictScans++;
+        return svnReadStatusAsync(path, options);
+      },
+    });
+    assert.equal(conflictScans, 1, 'no extra scan after resolving intermediate conflicts');
+    assert.deepEqual(fast.batches[4].conflicts.map(entry => entry.resolution), ['theirs-full', 'theirs-full']);
+    assert.equal(readFileSync(join(root, 'fast/second-conflict.txt'), 'utf8'), 'second incoming\n');
     const full = await launch('full', revisions, {
       merge: async (from, args, target, notify) => {
         const ok = await svnMerge(from, args, target, notify);
@@ -127,11 +143,10 @@ test('targeted merge status matches full scans and exceptions trigger full scans
     assert.equal(fast.result.status, 'ready', JSON.stringify(fast.result));
     assert.equal(full.result.status, 'ready', JSON.stringify(full.result));
     const targeted = fast.commands.filter(args => args.includes('--depth') && args.includes('empty'));
+    assert.equal(fast.commands.at(-1).at(-1), join(root, 'fast'));
+    assert.ok(!fast.commands.at(-1).includes('--depth'));
     assert.equal(targeted.length, 3, fast.lines.join('\n'));
     assert.equal(full.commands.filter(args => args.includes('--depth')).length, 0);
-    assert.ok(fast.lines.some(line => line.includes('涉及忽略')));
-    assert.ok(fast.lines.some(line => line.includes('存在冲突、结构变更')));
-    assert.ok(fast.lines.some(line => line.includes('合并汇总前完整检查')));
     assert.ok(targeted[0].some(arg => arg.endsWith('a @ file.txt@')), 'peg revision-safe target path');
     const normalize = (branch, entries) => entries.map(entry => ({ ...entry, path: relative(join(root, branch), entry.path) }))
       .sort((a, b) => a.path.localeCompare(b.path));
@@ -147,14 +162,19 @@ test('targeted merge status matches full scans and exceptions trigger full scans
     assert.equal(readFileSync(join(root, 'fast/conflict.txt'), 'utf8'), 'source conflict\n');
     assert.equal(svn('propget', 'svn:mergeinfo', join(root, 'fast')), svn('propget', 'svn:mergeinfo', join(root, 'full')));
 
+    let targetedAttempts = 0;
     const fallback = await launch('fallback', revisions.slice(0, 2), {
       status: async (path, options) => {
-        if (options?.targets) throw new Error('simulated targeted scan failure');
+        if (options?.targets) {
+          targetedAttempts++;
+          throw new Error('simulated targeted scan failure');
+        }
         return svnReadStatusAsync(path, options);
       },
     });
+    assert.equal(targetedAttempts, 1);
+    assert.equal(fallback.commands.length, 5, 'two initial reads, update, fallback and final scan');
     assert.equal(fallback.result.status, 'ready', JSON.stringify(fallback.result));
-    assert.ok(fallback.lines.some(line => line.includes('局部状态读取失败')));
     assert.equal(readFileSync(join(root, 'fallback/b.txt'), 'utf8'), 'second\n');
     const failed = await launch('failed', revisions.slice(0, 2), {
       merge: async (from, args, target, notify) => {
@@ -163,13 +183,11 @@ test('targeted merge status matches full scans and exceptions trigger full scans
       },
     });
     assert.equal(failed.result.status, 'error');
-    assert.ok(failed.lines.some(line => line.includes('全量状态检查: SVN merge 失败')));
     assert.equal(failed.commands.filter(args => args.includes('--depth')).length, 0);
     assert.ok(failed.result.changes.some(entry => entry.path.endsWith('a @ file.txt')));
     assert.equal(readFileSync(join(root, 'failed/b.txt'), 'utf8'), 'base\n');
     const protectedResult = await launch('protected', [protectedRevision, laterRevision]);
     assert.equal(protectedResult.result.status, 'conflict', JSON.stringify(protectedResult.result));
-    assert.ok(protectedResult.lines.some(line => line.includes('涉及受保护文件')));
     assert.equal(protectedResult.commands.filter(args => args.includes('--depth')).length, 0);
     assert.equal(readFileSync(join(protectedWorkspace, 'b.txt'), 'utf8'), 'base\n');
     const silentProtected = await launch('silent-protected', revisions.slice(0, 2), {
@@ -180,10 +198,44 @@ test('targeted merge status matches full scans and exceptions trigger full scans
       },
     });
     assert.equal(silentProtected.result.status, 'conflict', JSON.stringify(silentProtected.result));
-    assert.ok(silentProtected.lines.some(line => line.includes('受保护文件发生变化')));
     assert.equal(silentProtected.commands.filter(args => args.includes('--depth')).length, 1, 'fingerprint check must fall back after the targeted scan');
     assert.equal(readFileSync(join(silentProtectedWorkspace, 'b.txt'), 'utf8'), 'base\n');
     assert.equal(run('svnlook', ['youngest', repo]), initialHead, 'no merge may commit automatically');
     assert.ok(existsSync(join(root, 'fast/added.txt')));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('intermediate conflicts use one scan and only failed pure tree conflicts retry working', async () => {
+  const root = join(tmpdir(), 'mock-merge');
+  const tree = { path: join(root, 'tree'), treeConflict: true, text: ' ', property: ' ' };
+  const mixed = { ...tree, path: join(root, 'mixed'), property: 'C' };
+  const text = { ...tree, path: join(root, 'file'), treeConflict: false, text: 'C' };
+  const retries = [];
+  let merges = 0;
+  let checks = 0;
+  const ops = {
+    exists: () => true,
+    update: async () => true,
+    merged: async () => new Set(),
+    merge: async () => {
+      merges++;
+      return true;
+    },
+    status: () => {
+      if (!merges) return [];
+      checks++;
+      return [tree, mixed, text];
+    },
+    resolve: async (path, accept) => {
+      if (accept === 'working') retries.push(path);
+      return accept === 'working';
+    },
+  };
+  const options = { ignorePaths: [], singleRevision: true };
+  const result = await mergeBranch('mock', root, 'source', ['-c', '1,2'], () => {}, ops, options);
+  assert.equal(result.status, 'conflict', result.message);
+  assert.equal(merges, 1);
+  assert.equal(checks, 1);
+  assert.deepEqual(retries, [tree.path]);
+  assert.deepEqual(result.conflicts.map(entry => entry.resolution), ['working', 'unresolved', 'unresolved']);
 });

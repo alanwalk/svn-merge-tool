@@ -40,7 +40,7 @@ Options:
   -r, --revisions <list>    Revisions or ranges, e.g. 1001,1002-1005,1008
   -o, --output <path>       Output directory for log and message files (overrides config)
   -i, --ignore <paths>      Comma-separated paths to ignore (appended to config ignore list)
-  -V, --verbose             Show ignored/reverted file details in console output
+  -V, --verbose             Show SVN commands, file changes and full summary
   -d, --dry-run             List eligible revisions and their log messages, no merge
   -C, --commit              Auto svn commit after successful merge (uses generated merge message)
   -v, --version             Output version number
@@ -85,7 +85,7 @@ workspace: /path/to/working-copy
 from: http://svn.example.com/branches/feature
 output: /logs/svn             # optional
 commit: true                  # optional: auto svn commit after successful merge
-verbose: false                # optional: show ignored/reverted details (same as -V)
+verbose: false                # optional: show detailed progress and summary (same as -V)
 ignore:
   - src/thirdparty/generated
   - assets/auto-generated/catalog.json
@@ -97,7 +97,7 @@ ignore:
 | `from`      | Source branch URL (same as `-f`)                                                                                 |
 | `output`    | Directory for output files. Absolute path or relative to workspace. Defaults to `.svnmerge/` under workspace.    |
 | `commit`    | Set to `true` to automatically run `svn commit` after a successful merge (same as `-C`)                          |
-| `verbose`   | Set to `true` to show ignored/reverted file details in console (same as `-V`)                                    |
+| `verbose`   | Show detailed progress and summary, equivalent to `-V`                                    |
 | `ignore`    | List of workspace-relative paths (files or folders) to always discard. CLI `-i` paths are appended to this list. |
 
 Command-line options `-w`, `-f`, `-o`, `-V`, `-C` override the corresponding config file values.

@@ -12,10 +12,19 @@ function conflictInfo(conflict: ConflictResult): ConflictInfo {
 export async function run(options: MergeOptions, logger: Logger): Promise<MergeSummary> {
   const { workspace, fromUrl, revisions, ignorePaths = [], verbose = false } = options;
   const results: RevisionMergeResult[] = [];
+  const showProgress = (line: string) => {
+    if (verbose) {
+      console.log(line);
+      return;
+    }
+    if (line.startsWith('svn update ')) {
+      console.log('Updating workspace...');
+    } else if (/^(At revision |Updated to revision |svn:|Skipped\b|Warning:|Error:|\[错误\]|警告|错误)/i.test(line)) {
+      console.log(line);
+    }
+  };
   const execution = await withLogSink((context, message) => logger.log(`[${context}] ${message}`), () =>
-    mergeBranch(workspace, workspace, fromUrl, ['-c', revisions.join(',')], line => {
-      if (verbose || line.startsWith('svn ') || line.startsWith('解决')) console.log(line);
-    }, {}, {
+    mergeBranch(workspace, workspace, fromUrl, ['-c', revisions.join(',')], showProgress, {}, {
       ignorePaths, allowDirty: options.allowDirty, generatedLog: logger.getLogPath(), singleRevision: true,
       onBatch(batch) {
         const revision = Number(batch.revisions[0]);
@@ -27,8 +36,19 @@ export async function run(options: MergeOptions, logger: Logger): Promise<MergeS
           modified: batch.changes.map(entry => ({ path: entry.path, isDirectory: isDir(entry.path) })),
         });
         const label = `[${results.length}/${revisions.length}] r${revision}`;
-        console.log(`${label} ${batch.success ? '✓' : 'FAILED'}`);
-        logger.log(`${label} ${batch.success ? '✓' : 'FAILED'}`);
+        const details: string[] = [];
+        const unresolved = batch.conflicts.filter(entry => entry.resolution === 'unresolved').length;
+        const resolved = batch.conflicts.length - unresolved;
+        if (resolved) {
+          const onlyTrees = batch.conflicts.every(entry => entry.tree);
+          const kind = onlyTrees ? 'tree conflict' : 'conflict';
+          details.push(`${resolved} ${kind}${resolved === 1 ? '' : 's'} resolved`);
+        }
+        if (unresolved) details.push(`${unresolved} unresolved`);
+        const status = batch.success ? '✓' : 'FAILED';
+        const progress = [`${label} ${status}`, ...details].join('  ');
+        console.log(progress);
+        logger.log(progress);
       },
     }));
 
